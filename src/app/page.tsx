@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { calculateRO, ROInputs, ROOutputs, ROResult } from "@/lib/ro-engine";
 import {
   LineChart,
@@ -188,30 +188,138 @@ export default function Home() {
   const exportToCSV = () => {
     if (logData.length === 0 || logParams.length === 0) return;
 
-    // Headers
-    const headers = ["Timestamp", ...logParams.map(p => `${p.name}${p.unit ? ` (${p.unit})` : ''}`)];
+    // Headers (quoted to handle commas in names)
+    const headers = ['"Timestamp"', ...logParams.map(p => {
+      const label = `${p.name}${p.unit ? ` (${p.unit})` : ''}`;
+      return `"${label.replace(/"/g, '""')}"`;
+    })];
 
     // Rows
     const rows = logData.map(entry => {
-      const row = [// eslint-disable-next-line
-        `"${entry.timestamp}"`];
+      const row = [`"${String(entry.timestamp).replace(/"/g, '""')}"`];
       logParams.forEach(p => {
         const val = entry[p.id] ?? "";
-        row.push(`"${val}"`);
+        row.push(`"${String(val).replace(/"/g, '""')}"`);
       });
       return row.join(",");
     });
 
-    const csvContent = [headers.join(","), ...rows].join("\n");
+    // UTF-8 BOM for proper Excel/Sheets encoding
+    const BOM = "\uFEFF";
+    const csvContent = BOM + [headers.join(","), ...rows].join("\r\n");
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-    const link = document.createElement("a");
     const url = URL.createObjectURL(blob);
-    link.setAttribute("href", url);
-    link.setAttribute("download", `ro_experiment_data_${new Date().toISOString().slice(0, 10)}.csv`);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `ro_experiment_data_${new Date().toISOString().slice(0, 10)}.csv`;
     link.style.visibility = "hidden";
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  /* --- CSV import --- */
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const parseCSVLine = (line: string): string[] => {
+    const result: string[] = [];
+    let current = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (i + 1 < line.length && line[i + 1] === '"') {
+            current += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          current += ch;
+        }
+      } else {
+        if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ",") {
+          result.push(current.trim());
+          current = "";
+        } else {
+          current += ch;
+        }
+      }
+    }
+    result.push(current.trim());
+    return result;
+  };
+
+  const importFromCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (evt) => {
+      const text = evt.target?.result as string;
+      if (!text) return;
+
+      // Strip BOM if present
+      const clean = text.replace(/^\uFEFF/, "");
+      const lines = clean.split(/\r?\n/).filter(l => l.trim() !== "");
+      if (lines.length < 2) return; // need at least header + 1 row
+
+      // Parse headers → create parameters
+      const headers = parseCSVLine(lines[0]);
+      // First column is assumed to be Timestamp (or row label)
+      const paramHeaders = headers.slice(1);
+
+      const newParams: LogParam[] = paramHeaders.map((h, i) => {
+        // Try to extract unit from "Name (unit)" format
+        const match = h.match(/^(.+?)\s*\((.+)\)$/);
+        const name = match ? match[1].trim() : h;
+        const unit = match ? match[2].trim() : "";
+        return {
+          id: `imp_${Date.now()}_${i}`,
+          name,
+          unit,
+          type: "number" as const,
+        };
+      });
+
+      // Parse data rows
+      const newData: LogEntry[] = [];
+      for (let r = 1; r < lines.length; r++) {
+        const cells = parseCSVLine(lines[r]);
+        if (cells.length < 2) continue;
+
+        const entry: LogEntry = {
+          id: `imp_row_${Date.now()}_${r}`,
+          timestamp: cells[0] || new Date().toLocaleString(),
+        };
+
+        newParams.forEach((p, ci) => {
+          const raw = cells[ci + 1] ?? "";
+          const num = Number(raw);
+          entry[p.id] = raw !== "" && !isNaN(num) ? num : raw;
+          // If any value in this column is non-numeric, mark param as text
+          if (raw !== "" && isNaN(num)) {
+            newParams[ci] = { ...newParams[ci], type: "text" };
+          }
+        });
+
+        newData.push(entry);
+      }
+
+      // Replace existing logger state with imported data
+      setLogParams(newParams);
+      setLogData(newData);
+      saveToStorage(LOGGER_PARAMS_KEY, newParams);
+      saveToStorage(LOGGER_DATA_KEY, newData);
+    };
+
+    reader.readAsText(file);
+    // Reset file input so same file can be re-imported
+    e.target.value = "";
   };
 
   /* --- handlers --- */
@@ -578,13 +686,28 @@ export default function Home() {
                   Define custom parameters and log manual observations to export to CSV.
                 </p>
               </div>
-              <button
-                onClick={exportToCSV}
-                disabled={logData.length === 0}
-                className="py-2.5 px-5 rounded-lg bg-surface border border-border text-foreground font-medium text-sm hover:border-accent hover:text-accent transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
-              >
-                <span>⬇</span> Export CSV
-              </button>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="py-2.5 px-5 rounded-lg bg-surface border border-border text-foreground font-medium text-sm hover:border-accent hover:text-accent transition-all flex items-center gap-2"
+                >
+                  <span>⬆</span> Import CSV
+                </button>
+                <button
+                  onClick={exportToCSV}
+                  disabled={logData.length === 0}
+                  className="py-2.5 px-5 rounded-lg bg-surface border border-border text-foreground font-medium text-sm hover:border-accent hover:text-accent transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2"
+                >
+                  <span>⬇</span> Export CSV
+                </button>
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv"
+                onChange={importFromCSV}
+                className="hidden"
+              />
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
